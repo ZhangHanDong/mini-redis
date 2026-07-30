@@ -73,12 +73,12 @@ async fn key_value_timeout() {
     // Establish a connection to the server
     let mut stream = TcpStream::connect(addr).await.unwrap();
 
-    // Set a key
+    // First set the key without a timer. With modern Tokio's paused clock, the
+    // runtime may auto-advance to the next timer whenever no task is ready.
+    // Mixing a live TCP read with an already-armed one-second timer therefore
+    // makes "read once before expiry" scheduler-dependent.
     stream
-        .write_all(
-            b"*5\r\n$3\r\nSET\r\n$5\r\nhello\r\n$5\r\nworld\r\n\
-                     +EX\r\n:1\r\n",
-        )
+        .write_all(b"*3\r\n$3\r\nSET\r\n$5\r\nhello\r\n$5\r\nworld\r\n")
         .await
         .unwrap();
 
@@ -101,6 +101,20 @@ async fn key_value_timeout() {
     stream.read_exact(&mut response).await.unwrap();
 
     assert_eq!(b"$5\r\nworld\r\n", &response);
+
+    // Arm the expiration only after the pre-expiry behavior has been proved.
+    // This keeps virtual-time advancement fully under the test's control.
+    stream
+        .write_all(
+            b"*5\r\n$3\r\nSET\r\n$5\r\nhello\r\n$5\r\nworld\r\n\
+                     +EX\r\n:1\r\n",
+        )
+        .await
+        .unwrap();
+
+    let mut response = [0; 5];
+    stream.read_exact(&mut response).await.unwrap();
+    assert_eq!(b"+OK\r\n", &response);
 
     // Wait for the key to expire
     time::advance(Duration::from_secs(1)).await;

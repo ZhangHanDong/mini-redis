@@ -66,11 +66,11 @@ impl Frame {
     pub fn check(src: &mut Cursor<&[u8]>) -> Result<(), Error> {
         match get_u8(src)? {
             b'+' => {
-                get_line(src)?;
+                get_line_fast(src)?;
                 Ok(())
             }
             b'-' => {
-                get_line(src)?;
+                get_line_fast(src)?;
                 Ok(())
             }
             b':' => {
@@ -94,8 +94,8 @@ impl Frame {
                     // Read the bulk string
                     let len: usize = get_decimal(src)?.try_into()?;
 
-                    // skip that number of bytes + 2 (\r\n).
-                    skip(src, len + 2)
+                    get_bulk(src, len)?;
+                    Ok(())
                 }
             }
             b'*' => {
@@ -148,16 +148,8 @@ impl Frame {
                 } else {
                     // Read the bulk string
                     let len = get_decimal(src)?.try_into()?;
-                    let n = len + 2;
 
-                    if src.remaining() < n {
-                        return Err(Error::Incomplete);
-                    }
-
-                    let data = Bytes::copy_from_slice(&src.chunk()[..len]);
-
-                    // skip that number of bytes + 2 (\r\n).
-                    skip(src, n)?;
+                    let data = Bytes::copy_from_slice(get_bulk(src, len)?);
 
                     Ok(Frame::Bulk(data))
                 }
@@ -237,15 +229,6 @@ fn get_u8(src: &mut Cursor<&[u8]>) -> Result<u8, Error> {
     Ok(src.get_u8())
 }
 
-fn skip(src: &mut Cursor<&[u8]>, n: usize) -> Result<(), Error> {
-    if src.remaining() < n {
-        return Err(Error::Incomplete);
-    }
-
-    src.advance(n);
-    Ok(())
-}
-
 /// Read a new-line terminated decimal
 fn get_decimal(src: &mut Cursor<&[u8]>) -> Result<u64, Error> {
     use atoi::atoi;
@@ -255,21 +238,67 @@ fn get_decimal(src: &mut Cursor<&[u8]>) -> Result<u64, Error> {
     atoi::<u64>(line).ok_or_else(|| "protocol error; invalid frame format".into())
 }
 
+/// Read a bulk payload and its trailing CRLF.
+#[inline]
+fn get_bulk<'a>(src: &mut Cursor<&'a [u8]>, len: usize) -> Result<&'a [u8], Error> {
+    let frame_len = len.checked_add(2).ok_or(Error::Incomplete)?;
+
+    if src.remaining() < frame_len {
+        return Err(Error::Incomplete);
+    }
+
+    let start = src.position() as usize;
+
+    if src.chunk()[len] != b'\r' || src.chunk()[len + 1] != b'\n' {
+        return Err("protocol error; invalid frame format".into());
+    }
+
+    src.advance(frame_len);
+    Ok(&src.get_ref()[start..start + len])
+}
+
 /// Find a line
 fn get_line<'a>(src: &mut Cursor<&'a [u8]>) -> Result<&'a [u8], Error> {
-    // Scan the bytes directly
+    // Short RESP metadata lines are the common path. A direct byte loop avoids
+    // vectorized-search setup overhead for array lengths and bulk lengths.
     let start = src.position() as usize;
-    // Scan to the second to last byte
-    let end = src.get_ref().len() - 1;
+    let end = src.get_ref().len().saturating_sub(1);
 
     for i in start..end {
         if src.get_ref()[i] == b'\r' && src.get_ref()[i + 1] == b'\n' {
+            src.set_position((i + 2) as u64);
+            return Ok(&src.get_ref()[start..i]);
+        }
+    }
+
+    Err(Error::Incomplete)
+}
+
+/// Find CRLF in a potentially long inline frame.
+///
+/// Simple and error frames may contain a long human-readable line. For those
+/// two frame kinds, searching for the rarer CR byte with `memchr` is much
+/// faster than a byte-at-a-time loop. Decimal metadata continues to use
+/// `get_line`, because its lines are normally only a few bytes long.
+fn get_line_fast<'a>(src: &mut Cursor<&'a [u8]>) -> Result<&'a [u8], Error> {
+    use memchr::memchr;
+
+    let start = src.position() as usize;
+    let bytes = src.get_ref();
+    let mut search_from = start;
+
+    while let Some(relative) = memchr(b'\r', &bytes[search_from..]) {
+        let i = search_from + relative;
+
+        if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
             // We found a line, update the position to be *after* the \n
             src.set_position((i + 2) as u64);
 
             // Return the line
             return Ok(&src.get_ref()[start..i]);
         }
+
+        search_from = i + 1;
     }
 
     Err(Error::Incomplete)
@@ -307,5 +336,32 @@ impl fmt::Display for Error {
             Error::Incomplete => "stream ended early".fmt(fmt),
             Error::Other(err) => err.fmt(fmt),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, Frame};
+    use std::io::Cursor;
+
+    #[test]
+    fn check_long_simple_frame_with_embedded_carriage_return() {
+        let mut bytes = Vec::from(&b"+"[..]);
+        bytes.extend(std::iter::repeat_n(b'x', 4 * 1024));
+        bytes.extend_from_slice(b"\rstill-payload\r\n");
+
+        let mut cursor = Cursor::new(bytes.as_slice());
+        Frame::check(&mut cursor).expect("a lone CR must not terminate the frame");
+
+        assert_eq!(cursor.position() as usize, bytes.len());
+    }
+
+    #[test]
+    fn check_long_simple_frame_without_crlf_is_incomplete() {
+        let mut bytes = Vec::from(&b"+"[..]);
+        bytes.extend(std::iter::repeat_n(b'x', 4 * 1024));
+
+        let mut cursor = Cursor::new(bytes.as_slice());
+        assert!(matches!(Frame::check(&mut cursor), Err(Error::Incomplete)));
     }
 }

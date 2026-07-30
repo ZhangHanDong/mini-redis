@@ -13,24 +13,18 @@ use tokio::net::TcpListener;
 use tokio::signal;
 
 #[cfg(feature = "otel")]
-// To be able to set the XrayPropagator
 use opentelemetry::global;
 #[cfg(feature = "otel")]
-// To configure certain options such as sampling rate
-use opentelemetry::sdk::trace as sdktrace;
+use opentelemetry::trace::TracerProvider as _;
 #[cfg(feature = "otel")]
-// For passing along the same XrayId across services
-use opentelemetry_aws::trace::XrayPropagator;
-#[cfg(feature = "otel")]
-// The `Ext` traits are to allow the Registry to accept the
-// OpenTelemetry-specific types (such as `OpenTelemetryLayer`)
-use tracing_subscriber::{
-    fmt, layer::SubscriberExt, util::SubscriberInitExt, util::TryInitError, EnvFilter,
-};
+use opentelemetry_sdk::{trace::SdkTracerProvider, Resource};
+use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 #[tokio::main]
 pub async fn main() -> mini_redis::Result<()> {
-    set_up_logging()?;
+    // Keep the provider alive until after the server has drained. Its Drop
+    // implementation flushes any remaining OTLP spans when `otel` is enabled.
+    let _logging = set_up_logging()?;
 
     let cli = Cli::parse();
     let port = cli.port.unwrap_or(DEFAULT_PORT);
@@ -50,45 +44,58 @@ struct Cli {
     port: Option<u16>,
 }
 
-#[cfg(not(feature = "otel"))]
-fn set_up_logging() -> mini_redis::Result<()> {
-    // See https://docs.rs/tracing for more info
-    tracing_subscriber::fmt::try_init()
+struct LoggingGuard {
+    #[cfg(feature = "otel")]
+    provider: SdkTracerProvider,
 }
 
 #[cfg(feature = "otel")]
-fn set_up_logging() -> Result<(), TryInitError> {
-    // Set the global propagator to X-Ray propagator
-    // Note: If you need to pass the x-amzn-trace-id across services in the same trace,
-    // you will need this line. However, this requires additional code not pictured here.
-    // For a full example using hyper, see:
-    // https://github.com/open-telemetry/opentelemetry-rust/blob/v0.19.0/examples/aws-xray/src/server.rs#L14-L26
-    global::set_text_map_propagator(XrayPropagator::default());
+impl Drop for LoggingGuard {
+    fn drop(&mut self) {
+        if let Err(error) = self.provider.shutdown() {
+            eprintln!("failed to flush OpenTelemetry spans: {error}");
+        }
+    }
+}
 
-    let tracer = opentelemetry_otlp::new_pipeline()
-        .tracing()
-        .with_exporter(opentelemetry_otlp::new_exporter().tonic())
-        .with_trace_config(
-            sdktrace::config()
-                .with_sampler(sdktrace::Sampler::AlwaysOn)
-                // Needed in order to convert the trace IDs into an Xray-compatible format
-                .with_id_generator(sdktrace::XrayIdGenerator::default()),
-        )
-        .install_simple()
-        .expect("Unable to initialize OtlpPipeline");
+fn set_up_logging() -> mini_redis::Result<LoggingGuard> {
+    let registry = tracing_subscriber::registry();
 
-    // Create a tracing layer with the configured tracer
-    let opentelemetry = tracing_opentelemetry::layer().with_tracer(tracer);
+    // `spawn` returns a Layer instead of installing an exclusive global
+    // subscriber. This is what allows tokio-console, fmt, and OpenTelemetry to
+    // observe the same process at the same time.
+    #[cfg(feature = "console")]
+    let registry = registry.with(console_subscriber::spawn());
 
-    // Parse an `EnvFilter` configuration from the `RUST_LOG`
-    // environment variable.
-    let filter = EnvFilter::from_default_env();
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,mini_redis=debug"));
 
-    // Use the tracing subscriber `Registry`, or any other subscriber
-    // that impls `LookupSpan`
-    tracing_subscriber::registry()
-        .with(opentelemetry)
-        .with(filter)
-        .with(fmt::Layer::default())
-        .try_init()
+    #[cfg(feature = "otel")]
+    {
+        let exporter = opentelemetry_otlp::SpanExporter::builder()
+            .with_tonic()
+            .build()?;
+        let provider = SdkTracerProvider::builder()
+            .with_batch_exporter(exporter)
+            .with_resource(Resource::builder().with_service_name("mini-redis").build())
+            .build();
+        global::set_tracer_provider(provider.clone());
+
+        let tracer = provider.tracer("mini-redis");
+        let otel_layer = tracing_opentelemetry::layer().with_tracer(tracer);
+
+        registry
+            .with(otel_layer)
+            .with(filter)
+            .with(fmt::layer())
+            .try_init()?;
+
+        return Ok(LoggingGuard { provider });
+    }
+
+    #[cfg(not(feature = "otel"))]
+    {
+        registry.with(filter).with(fmt::layer()).try_init()?;
+        Ok(LoggingGuard {})
+    }
 }
